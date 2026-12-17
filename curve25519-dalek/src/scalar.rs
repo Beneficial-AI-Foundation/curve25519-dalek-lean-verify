@@ -124,19 +124,17 @@ use cfg_if::cfg_if;
 
 #[cfg(feature = "group")]
 use group::ff::{Field, FromUniformBytes, PrimeField};
-#[cfg(feature = "group-bits")]
-use group::ff::{FieldBits, PrimeFieldBits};
 
-#[cfg(any(test, feature = "group"))]
-use rand_core::RngCore;
+#[cfg(feature = "group")]
+use rand_core::TryRng;
 
-#[cfg(any(test, feature = "rand_core"))]
-use rand_core::CryptoRngCore;
+#[cfg(feature = "rand_core")]
+use rand_core::CryptoRng;
 
-#[cfg(feature = "digest")]
-use digest::generic_array::typenum::U64;
 #[cfg(feature = "digest")]
 use digest::Digest;
+#[cfg(feature = "digest")]
+use digest::array::typenum::U64;
 
 use subtle::Choice;
 use subtle::ConditionallySelectable;
@@ -148,6 +146,8 @@ use zeroize::Zeroize;
 
 use crate::backend;
 use crate::constants;
+
+pub(crate) const HEEA_MAX_INDEX: usize = 129;
 
 cfg_if! {
     if #[cfg(curve25519_dalek_backend = "fiat")] {
@@ -271,10 +271,6 @@ impl Scalar {
     /// `EdwardsPoint::vartime_double_scalar_mul_basepoint`. **Do not use this function** unless
     /// you absolutely have to.
     #[cfg(feature = "legacy_compatibility")]
-    #[deprecated(
-        since = "4.0.0",
-        note = "This constructor outputs scalars with undefined scalar-scalar arithmetic. See docs."
-    )]
     pub const fn from_bits(bytes: [u8; 32]) -> Scalar {
         let mut s = Scalar { bytes };
         // Ensure invariant #1 holds. That is, make s < 2^255 by masking the high bit.
@@ -571,13 +567,11 @@ impl Scalar {
         ],
     };
 
-    #[cfg(any(test, feature = "rand_core"))]
     /// Return a `Scalar` chosen uniformly at random using a user-provided RNG.
     ///
     /// # Inputs
     ///
-    /// * `rng`: any RNG which implements `CryptoRngCore`
-    ///   (i.e. `CryptoRng` + `RngCore`) interface.
+    /// * `rng`: any RNG which implements `CryptoRng` interface.
     ///
     /// # Returns
     ///
@@ -588,13 +582,13 @@ impl Scalar {
     /// ```
     /// # fn main() {
     /// use curve25519_dalek::scalar::Scalar;
+    /// use getrandom::{SysRng, rand_core::UnwrapErr};
     ///
-    /// use rand_core::OsRng;
-    ///
-    /// let mut csprng = OsRng;
+    /// let mut csprng = UnwrapErr(SysRng);
     /// let a: Scalar = Scalar::random(&mut csprng);
     /// # }
-    pub fn random<R: CryptoRngCore + ?Sized>(rng: &mut R) -> Self {
+    #[cfg(feature = "rand_core")]
+    pub fn random<R: CryptoRng + ?Sized>(rng: &mut R) -> Self {
         let mut scalar_bytes = [0u8; 64];
         rng.fill_bytes(&mut scalar_bytes);
         Scalar::from_bytes_mod_order_wide(&scalar_bytes)
@@ -775,7 +769,7 @@ impl Scalar {
     ///     Scalar::from(11u64),
     /// ];
     ///
-    /// let allinv = Scalar::batch_invert(&mut scalars);
+    /// let allinv = Scalar::invert_batch(&mut scalars);
     ///
     /// assert_eq!(allinv, Scalar::from(3*5*7*11u64).invert());
     /// assert_eq!(scalars[0], Scalar::from(3u64).invert());
@@ -784,8 +778,39 @@ impl Scalar {
     /// assert_eq!(scalars[3], Scalar::from(11u64).invert());
     /// # }
     /// ```
+    pub fn invert_batch<const N: usize>(inputs: &mut [Scalar; N]) -> Scalar {
+        let one: UnpackedScalar = Scalar::ONE.unpack().as_montgomery();
+
+        let mut scratch = [one; N];
+
+        Self::invert_batch_internal(inputs, &mut scratch)
+    }
+
+    /// Given a slice of nonzero (possibly secret) `Scalar`s, compute their inverses in a batch.
+    /// This the allocating form of [`Self::invert_batch`]. See those docs for examples.
+    ///
+    /// # Return
+    ///
+    /// Each element of `inputs` is replaced by its inverse.
+    ///
+    /// The product of all inverses is returned.
+    ///
+    /// # Warning
+    ///
+    /// All input `Scalars` **MUST** be nonzero.  If you cannot
+    /// *prove* that this is the case, you **SHOULD NOT USE THIS
+    /// FUNCTION**.
     #[cfg(feature = "alloc")]
-    pub fn batch_invert(inputs: &mut [Scalar]) -> Scalar {
+    pub fn invert_batch_alloc(inputs: &mut [Scalar]) -> Scalar {
+        let n = inputs.len();
+        let one: UnpackedScalar = Scalar::ONE.unpack().as_montgomery();
+
+        let mut scratch = vec![one; n];
+
+        Self::invert_batch_internal(inputs, &mut scratch)
+    }
+
+    fn invert_batch_internal(inputs: &mut [Scalar], scratch: &mut [UnpackedScalar]) -> Scalar {
         // This code is essentially identical to the FieldElement
         // implementation, and is documented there.  Unfortunately,
         // it's not easy to write it generically, since here we want
@@ -793,28 +818,19 @@ impl Scalar {
         // externally, but there's no corresponding distinction for
         // field elements.
 
-        let n = inputs.len();
-        let one: UnpackedScalar = Scalar::ONE.unpack().as_montgomery();
-
-        let mut scratch = vec![one; n];
-
         // Keep an accumulator of all of the previous products
         let mut acc = Scalar::ONE.unpack().as_montgomery();
 
         // Pass through the input vector, recording the previous
         // products in the scratch space
-        // (using while loop to avoid iter_mut().zip() which pulls in Iterator traits)
-        let mut i = 0;
-        while i < n {
-            let input = &mut inputs[i];
-            scratch[i] = acc;
+        for (input, scratch) in inputs.iter_mut().zip(scratch.iter_mut()) {
+            *scratch = acc;
 
             // Avoid unnecessary Montgomery multiplication in second pass by
             // keeping inputs in Montgomery form
             let tmp = input.unpack().as_montgomery();
             *input = tmp.pack();
             acc = UnpackedScalar::montgomery_mul(&acc, &tmp);
-            i += 1;
         }
 
         // acc is nonzero iff all inputs are nonzero
@@ -827,26 +843,36 @@ impl Scalar {
         let ret = acc.pack();
 
         // Pass through the vector backwards to compute the inverses
-        // in place (using while loop to avoid .rev() which causes Charon trait mismatch)
-        let mut i = n;
-        while i > 0 {
-            i -= 1;
-            let input = &mut inputs[i];
-            let scratch_val = &scratch[i];
+        // in place
+        for (input, scratch) in inputs.iter_mut().rev().zip(scratch.iter().rev()) {
             let tmp = UnpackedScalar::montgomery_mul(&acc, &input.unpack());
-            *input = UnpackedScalar::montgomery_mul(&acc, scratch_val).pack();
+            *input = UnpackedScalar::montgomery_mul(&acc, scratch).pack();
             acc = tmp;
         }
 
         #[cfg(feature = "zeroize")]
-        Zeroize::zeroize(&mut scratch);
+        Zeroize::zeroize(&mut scratch.iter_mut());
 
         ret
     }
 
+    /// Compute `b` such that `b + b = a mod modulus`.
+    pub fn div_by_2(&self) -> Self {
+        // We are looking for such `b` that `b + b = a mod modulus`.
+        // Two possibilities:
+        // - if `a` is even, we can just divide by 2;
+        // - if `a` is odd, we divide `(a + modulus)` by 2.
+        let is_odd = Choice::from(self.as_bytes()[0] & 1);
+        let mut scalar = self.unpack();
+        scalar.conditional_add_l(is_odd);
+
+        let carry = scalar.shr1_assign();
+        debug_assert_eq!(carry, 0);
+
+        scalar.pack()
+    }
+
     /// Get the bits of the scalar, in little-endian order
-    #[cfg(not(verify))]
-    #[allow(dead_code)]
     pub(crate) fn bits_le(&self) -> impl DoubleEndedIterator<Item = bool> + '_ {
         (0..256).map(|i| {
             // As i runs from 0..256, the bottom 3 bits index the bit, while the upper bits index
@@ -1008,21 +1034,17 @@ impl Scalar {
             (x >> 4) & 15
         }
 
-        let mut i = 0;
-        while i < 32 {
+        for i in 0..32 {
             output[2 * i] = bot_half(self[i]) as i8;
             output[2 * i + 1] = top_half(self[i]) as i8;
-            i += 1;
         }
         // Precondition note: since self[31] <= 127, output[63] <= 7
 
         // Step 2: recenter coefficients from [0,16) to [-8,8)
-        let mut i = 0;
-        while i < 63 {
+        for i in 0..63 {
             let carry = (output[i] + 8) >> 4;
             output[i] -= carry << 4;
             output[i + 1] += carry;
-            i += 1;
         }
         // Precondition note: output[63] is not recentered.  It
         // increases by carry <= 1.  Thus output[63] <= 8.
@@ -1037,18 +1059,11 @@ impl Scalar {
         debug_assert!(w >= 4);
         debug_assert!(w <= 8);
 
-        // TODO: upstream uses `match w { 4..=7 => ..., 8 => ... }` but Aeneas
-        // translates usize match arms as scalar patterns which fail Lean's
-        // dependent elimination for Usize (see FIXME in
-        // aeneas/backends/lean/Aeneas/Std/Scalar/Notations.lean:131-142).
-        // Using if/else avoids the issue.
-        let digits_count = if w <= 7 {
-            (256 + w - 1) / w
-        } else if w == 8 {
+        let digits_count = match w {
+            4..=7 => 256_usize.div_ceil(w),
             // See comment in to_radix_2w on handling the terminal carry.
-            (256 + w - 1) / w + 1_usize
-        } else {
-            panic!("invalid radix parameter")
+            8 => 256_usize.div_ceil(w) + 1_usize,
+            _ => panic!("invalid radix parameter"),
         };
 
         debug_assert!(digits_count <= 64);
@@ -1094,7 +1109,7 @@ impl Scalar {
 
         let mut carry = 0u64;
         let mut digits = [0i8; 64];
-        let digits_count = (256 + w - 1) / w;
+        let digits_count = 256_usize.div_ceil(w);
         #[allow(clippy::needless_range_loop)]
         for i in 0..digits_count {
             // Construct a buffer of bits of the scalar, starting at `bit_offset`.
@@ -1128,12 +1143,9 @@ impl Scalar {
         // reduced scalars, but Scalar invariant #1 allows 255-bit scalars.
         // To handle this, we expand the size_hint by 1 when w=8,
         // and accumulate the final carry onto another digit.
-        // TODO: upstream uses `match w { 8 => ..., _ => ... }` — see
-        // TODO comment in to_radix_2w_size_hint for why we use if/else.
-        if w == 8 {
-            digits[digits_count] += carry as i8;
-        } else {
-            digits[digits_count - 1] += (carry << w) as i8;
+        match w {
+            8 => digits[digits_count] += carry as i8,
+            _ => digits[digits_count - 1] += (carry << w) as i8,
         }
 
         digits
@@ -1189,10 +1201,8 @@ impl UnpackedScalar {
 
         #[inline]
         fn square_multiply(y: &mut UnpackedScalar, squarings: usize, x: &UnpackedScalar) {
-            let mut i = 0;
-            while i <  squarings {
+            for _ in 0..squarings {
                 *y = y.montgomery_square();
-                i += 1;
             }
             *y = UnpackedScalar::montgomery_mul(y, x);
         }
@@ -1239,11 +1249,11 @@ impl Field for Scalar {
     const ZERO: Self = Self::ZERO;
     const ONE: Self = Self::ONE;
 
-    fn random(mut rng: impl RngCore) -> Self {
+    fn try_random<R: TryRng + ?Sized>(rng: &mut R) -> Result<Self, R::Error> {
         // NOTE: this is duplicated due to different `rng` bounds
         let mut scalar_bytes = [0u8; 64];
-        rng.fill_bytes(&mut scalar_bytes);
-        Self::from_bytes_mod_order_wide(&scalar_bytes)
+        rng.try_fill_bytes(&mut scalar_bytes)?;
+        Ok(Self::from_bytes_mod_order_wide(&scalar_bytes))
     }
 
     fn square(&self) -> Self {
@@ -1349,19 +1359,6 @@ impl PrimeField for Scalar {
     };
 }
 
-#[cfg(feature = "group-bits")]
-impl PrimeFieldBits for Scalar {
-    type ReprBits = [u8; 32];
-
-    fn to_le_bits(&self) -> FieldBits<Self::ReprBits> {
-        self.to_repr().into()
-    }
-
-    fn char_le_bits() -> FieldBits<Self::ReprBits> {
-        constants::BASEPOINT_ORDER_PRIVATE.to_bytes().into()
-    }
-}
-
 #[cfg(feature = "group")]
 impl FromUniformBytes<64> for Scalar {
     fn from_uniform_bytes(bytes: &[u8; 64]) -> Self {
@@ -1374,21 +1371,18 @@ impl FromUniformBytes<64> for Scalar {
 /// ## Panics
 /// Panics if `src.len() != 8 * dst.len()`.
 fn read_le_u64_into(src: &[u8], dst: &mut [u64]) {
-    assert!(src.len() == 8 * dst.len());
-    let mut i = 0;
-    while i < dst.len() {
-        let start = i * 8;
-        dst[i] = u64::from_le_bytes([
-            src[start],
-            src[start + 1],
-            src[start + 2],
-            src[start + 3],
-            src[start + 4],
-            src[start + 5],
-            src[start + 6],
-            src[start + 7],
-        ]);
-        i += 1;
+    assert!(
+        src.len() == 8 * dst.len(),
+        "src.len() = {}, dst.len() = {}",
+        src.len(),
+        dst.len()
+    );
+    for (bytes, val) in src.chunks(8).zip(dst.iter_mut()) {
+        *val = u64::from_le_bytes(
+            bytes
+                .try_into()
+                .expect("Incorrect src length, should be 8 * dst.len()"),
+        );
     }
 }
 
@@ -1419,9 +1413,124 @@ pub const fn clamp_integer(mut bytes: [u8; 32]) -> [u8; 32] {
     bytes
 }
 
+/// A [`Scalar`] which is guaranteed to be less than \\( 2^{128} \\).
+///
+/// Some variable-time algorithms are roughly twice as fast when a scalar is known to fit in the
+/// low half of its encoding, because they only have to walk 128 digits instead of 256 — see
+/// [`EdwardsPoint::vartime_triple_scalar_mul_basepoint`].
+///
+/// [`EdwardsPoint::vartime_triple_scalar_mul_basepoint`]: crate::edwards::EdwardsPoint::vartime_triple_scalar_mul_basepoint
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub struct HalfWidthScalar(Scalar);
+
+impl TryFrom<Scalar> for HalfWidthScalar {
+    type Error = ();
+
+    /// Attempt to view `scalar` as a `HalfWidthScalar`. Returns `Ok` if `value` is less
+    /// than \\( 2^{128} \\)
+    fn try_from(value: Scalar) -> Result<Self, Self::Error> {
+        if value.bytes[16..].iter().all(|&byte| byte == 0) {
+            Ok(Self(value))
+        } else {
+            Err(())
+        }
+    }
+}
+
+impl HalfWidthScalar {
+    /// The scalar \\( 0 \\).
+    pub const ZERO: Self = Self(Scalar::ZERO);
+
+    /// The scalar \\( 1 \\).
+    pub const ONE: Self = Self(Scalar::ONE);
+
+    /// Construct a `HalfWidthScalar` from the little-endian encoding of a 128-bit integer.
+    ///
+    /// Every 128-bit integer is a valid `HalfWidthScalar`, so this cannot fail.
+    pub const fn from_bytes(bytes: [u8; 16]) -> Self {
+        let mut s_bytes = [0u8; 32];
+        let mut i = 0;
+        while i < 16 {
+            s_bytes[i] = bytes[i];
+            i += 1;
+        }
+        // 2^128 < l, so the result is a canonical representative and both `Scalar` invariants
+        // hold.
+        Self(Scalar { bytes: s_bytes })
+    }
+
+    /// View this scalar as a full-width [`Scalar`].
+    pub const fn as_scalar(&self) -> &Scalar {
+        &self.0
+    }
+
+    /// The little-endian encoding of this scalar as a 128-bit integer.
+    pub fn to_bytes(&self) -> [u8; 16] {
+        let mut bytes = [0u8; 16];
+        bytes.copy_from_slice(&self.0.bytes[..16]);
+        bytes
+    }
+
+    /// Compute the width-`w` "Non-Adjacent Form" of this scalar. See
+    /// [`Scalar::non_adjacent_form`].
+    pub(crate) fn non_adjacent_form(&self, w: usize) -> [i8; 256] {
+        self.0.non_adjacent_form(w)
+    }
+}
+
+impl Scalar {
+    /// Split this scalar into halves \\( (s\_{lo}, s\_{hi}) \\) such that
+    /// \\( s = s\_{lo} + s\_{hi} 2^{128} \\).
+    ///
+    /// Both halves are less than \\( 2^{128} \\) by construction, so no bounds check is needed.
+    pub(crate) fn split_at_128(&self) -> (HalfWidthScalar, HalfWidthScalar) {
+        let mut lo = [0u8; 16];
+        let mut hi = [0u8; 16];
+        lo.copy_from_slice(&self.bytes[..16]);
+        hi.copy_from_slice(&self.bytes[16..]);
+
+        (
+            HalfWidthScalar::from_bytes(lo),
+            HalfWidthScalar::from_bytes(hi),
+        )
+    }
+}
+
+impl From<HalfWidthScalar> for Scalar {
+    fn from(x: HalfWidthScalar) -> Scalar {
+        x.0
+    }
+}
+
+macro_rules! impl_from_unsigned_for_half_width_scalar {
+    ($($t:ty),+) => {$(
+        impl From<$t> for HalfWidthScalar {
+            fn from(x: $t) -> HalfWidthScalar {
+                let mut bytes = [0u8; 16];
+                let x_bytes = x.to_le_bytes();
+                bytes[..x_bytes.len()].copy_from_slice(&x_bytes);
+                HalfWidthScalar::from_bytes(bytes)
+            }
+        }
+    )+};
+}
+
+impl_from_unsigned_for_half_width_scalar!(u8, u16, u32, u64, u128);
+
+#[cfg(feature = "zeroize")]
+impl Zeroize for HalfWidthScalar {
+    fn zeroize(&mut self) {
+        self.0.zeroize();
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod test {
     use super::*;
+    use getrandom::{
+        SysRng,
+        rand_core::{Rng, UnwrapErr},
+    };
 
     #[cfg(feature = "alloc")]
     use alloc::vec::Vec;
@@ -1561,6 +1670,7 @@ pub(crate) mod test {
         }
     }
 
+    #[cfg(feature = "rand_core")]
     fn non_adjacent_form_iter(w: usize, x: &Scalar) {
         let naf = x.non_adjacent_form(w);
 
@@ -1579,9 +1689,10 @@ pub(crate) mod test {
         assert_eq!(*x, y);
     }
 
+    #[cfg(feature = "rand_core")]
     #[test]
     fn non_adjacent_form_random() {
-        let mut rng = rand::thread_rng();
+        let mut rng = UnwrapErr(SysRng);
         for _ in 0..1_000 {
             let x = Scalar::random(&mut rng);
             for w in &[5, 6, 7, 8] {
@@ -1711,6 +1822,23 @@ pub(crate) mod test {
     }
 
     #[test]
+    fn div_by_2() {
+        // test a range of small scalars
+        for i in 0u64..32 {
+            let scalar = Scalar::from(i);
+            let dividend = scalar.div_by_2();
+            assert_eq!(scalar, dividend + dividend);
+        }
+
+        // test a range of scalars near the modulus
+        for i in 0u64..32 {
+            let scalar = Scalar::ZERO - Scalar::from(i);
+            let dividend = scalar.div_by_2();
+            assert_eq!(scalar, dividend + dividend);
+        }
+    }
+
+    #[test]
     fn reduce() {
         let biggest = Scalar::from_bytes_mod_order([0xff; 32]);
         assert_eq!(biggest, CANONICAL_2_256_MINUS_1);
@@ -1832,38 +1960,58 @@ pub(crate) mod test {
 
     #[test]
     #[cfg(feature = "serde")]
-    fn serde_bincode_scalar_roundtrip() {
-        use bincode;
-        let encoded = bincode::serialize(&X).unwrap();
-        let parsed: Scalar = bincode::deserialize(&encoded).unwrap();
+    fn serde_postcard_scalar_roundtrip() {
+        let encoded = postcard::to_allocvec(&X).unwrap();
+        let parsed: Scalar = postcard::from_bytes(&encoded).unwrap();
         assert_eq!(parsed, X);
 
         // Check that the encoding is 32 bytes exactly
         assert_eq!(encoded.len(), 32);
 
-        // Check that the encoding itself matches the usual one
-        assert_eq!(X, bincode::deserialize(X.as_bytes()).unwrap(),);
+        // Check that the encoding itself matches the usual one.
+        // serde::Deserialize on fixed-size arrays calls tuple deserialization. postcard
+        // (de)serializes tuples by just doing each element and that's it.
+        assert_eq!(X, postcard::from_bytes(X.as_bytes()).unwrap(),);
     }
 
-    #[cfg(all(debug_assertions, feature = "alloc"))]
+    #[cfg(debug_assertions)]
     #[test]
     #[should_panic]
-    fn batch_invert_with_a_zero_input_panics() {
-        let mut xs = vec![Scalar::ONE; 16];
+    fn invert_batch_with_a_zero_input_panics() {
+        let mut xs = [Scalar::ONE; 16];
         xs[3] = Scalar::ZERO;
         // This should panic in debug mode.
-        Scalar::batch_invert(&mut xs);
+        Scalar::invert_batch(&mut xs);
+    }
+
+    #[test]
+    fn invert_batch_empty() {
+        assert_eq!(Scalar::ONE, Scalar::invert_batch(&mut []));
+    }
+
+    #[test]
+    fn invert_batch_consistency() {
+        let mut x = Scalar::from(1u64);
+        let mut v1: [Scalar; 16] = core::array::from_fn(|_| {
+            let tmp = x;
+            x = x + x;
+            tmp
+        });
+        let v2 = v1;
+
+        let expected: Scalar = v1.iter().product();
+        let expected = expected.invert();
+        let ret = Scalar::invert_batch(&mut v1);
+        assert_eq!(ret, expected);
+
+        for (a, b) in v1.iter().zip(v2.iter()) {
+            assert_eq!(a * b, Scalar::ONE);
+        }
     }
 
     #[test]
     #[cfg(feature = "alloc")]
-    fn batch_invert_empty() {
-        assert_eq!(Scalar::ONE, Scalar::batch_invert(&mut []));
-    }
-
-    #[test]
-    #[cfg(feature = "alloc")]
-    fn batch_invert_consistency() {
+    fn batch_vec_invert_consistency() {
         let mut x = Scalar::from(1u64);
         let mut v1: Vec<_> = (0..16)
             .map(|_| {
@@ -1876,7 +2024,7 @@ pub(crate) mod test {
 
         let expected: Scalar = v1.iter().product();
         let expected = expected.invert();
-        let ret = Scalar::batch_invert(&mut v1);
+        let ret = Scalar::invert_batch_alloc(&mut v1);
         assert_eq!(ret, expected);
 
         for (a, b) in v1.iter().zip(v2.iter()) {
@@ -2075,7 +2223,7 @@ pub(crate) mod test {
     // was reduced and b was clamped and unreduced. This checks that was always well-defined.
     #[test]
     fn test_mul_reduction_invariance() {
-        let mut rng = rand::thread_rng();
+        let mut rng = UnwrapErr(SysRng);
 
         for _ in 0..10 {
             // Also define c that's clamped. We'll make sure that clamping doesn't affect
@@ -2105,6 +2253,185 @@ pub(crate) mod test {
             assert_eq!(a * c, reduced_mul_ac);
             assert_eq!(a.reduce() * c, reduced_mul_ac);
             assert_eq!(a * c.reduce(), reduced_mul_ac);
+        }
+    }
+
+    /// The scalar \\( 2^{128} \\), the exclusive upper bound on a `HalfWidthScalar`.
+    fn two_pow_128() -> Scalar {
+        // `Scalar::from(u128)` can't represent 2^128, so build it as 2^127 + 2^127.
+        let two_pow_127 = Scalar::from(1u128 << 127);
+        two_pow_127 + two_pow_127
+    }
+
+    #[test]
+    fn half_width_scalar_from_bytes_matches_from_u128() {
+        for x in [0u128, 1, 42, u64::MAX as u128, 1 << 127, u128::MAX] {
+            let from_int = HalfWidthScalar::from(x);
+            let from_bytes = HalfWidthScalar::from_bytes(x.to_le_bytes());
+
+            assert_eq!(from_int, from_bytes);
+            // ... and both agree with going through `Scalar`.
+            assert_eq!(from_int.as_scalar(), &Scalar::from(x));
+            // Round-trip back out to bytes.
+            assert_eq!(from_int.to_bytes(), x.to_le_bytes());
+        }
+    }
+
+    #[test]
+    fn half_width_scalar_from_unsigned_widths_agree() {
+        // The `From<u8/u16/u32/u64/u128>` impls must all encode the same integer identically.
+        let x = 0x7Au8;
+        let expected = HalfWidthScalar::from(x);
+
+        assert_eq!(HalfWidthScalar::from(u16::from(x)), expected);
+        assert_eq!(HalfWidthScalar::from(u32::from(x)), expected);
+        assert_eq!(HalfWidthScalar::from(u64::from(x)), expected);
+        assert_eq!(HalfWidthScalar::from(u128::from(x)), expected);
+    }
+
+    #[test]
+    fn half_width_scalar_constants() {
+        assert_eq!(HalfWidthScalar::ZERO.as_scalar(), &Scalar::ZERO);
+        assert_eq!(HalfWidthScalar::ONE.as_scalar(), &Scalar::ONE);
+        assert_eq!(HalfWidthScalar::ZERO, HalfWidthScalar::from(0u8));
+        assert_eq!(HalfWidthScalar::ONE, HalfWidthScalar::from(1u8));
+        // `Default` is zero, like `Scalar`'s.
+        assert_eq!(HalfWidthScalar::default(), HalfWidthScalar::ZERO);
+    }
+
+    #[test]
+    fn half_width_scalar_from_scalar_accepts_up_to_the_bound() {
+        // 2^128 - 1 is the largest accepted value.
+        let max = Scalar::from(u128::MAX);
+        let half = HalfWidthScalar::try_from(max).expect("2^128 - 1 is half-width");
+        assert_eq!(half.as_scalar(), &max);
+        assert_eq!(half, HalfWidthScalar::from(u128::MAX));
+
+        // Zero and one are trivially accepted.
+        assert!(HalfWidthScalar::try_from(Scalar::ZERO).is_ok());
+        assert!(HalfWidthScalar::try_from(Scalar::ONE).is_ok());
+    }
+
+    #[test]
+    fn half_width_scalar_from_scalar_rejects_the_bound_and_above() {
+        // 2^128 itself is one too many: rejected, rather than silently truncated to zero.
+        assert!(HalfWidthScalar::try_from(two_pow_128()).is_err());
+
+        // So is anything larger, including a full-width random scalar and -1 mod l.
+        assert!(HalfWidthScalar::try_from(two_pow_128() + Scalar::ONE).is_err());
+        assert!(HalfWidthScalar::try_from(-Scalar::ONE).is_err());
+        assert!(HalfWidthScalar::try_from(X).is_err());
+
+        // Every rejection is because bit 128 or above is set; check the boundary bit directly.
+        let mut just_over = [0u8; 32];
+        just_over[16] = 1;
+        assert!(HalfWidthScalar::try_from(Scalar { bytes: just_over }).is_err());
+    }
+
+    #[test]
+    fn half_width_scalar_round_trips_through_scalar() {
+        let x = HalfWidthScalar::from(0xDEAD_BEEF_u64);
+
+        // `Scalar::from(HalfWidthScalar)` and `from_scalar` are inverse.
+        let as_scalar = Scalar::from(x);
+        assert_eq!(&as_scalar, x.as_scalar());
+        assert_eq!(HalfWidthScalar::try_from(as_scalar), Ok(x));
+    }
+
+    #[test]
+    fn half_width_scalar_naf_matches_inner_scalar() {
+        let mut rng = UnwrapErr(SysRng);
+
+        for _ in 0..16 {
+            let mut bytes = [0u8; 16];
+            rng.fill_bytes(&mut bytes);
+            let x = HalfWidthScalar::from_bytes(bytes);
+
+            for w in [5usize, 8] {
+                assert_eq!(
+                    x.non_adjacent_form(w).as_slice(),
+                    x.as_scalar().non_adjacent_form(w).as_slice(),
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn scalar_split_at_128_edge_cases() {
+        // Zero splits into two zeroes.
+        let (lo, hi) = Scalar::ZERO.split_at_128();
+        assert_eq!(lo, HalfWidthScalar::ZERO);
+        assert_eq!(hi, HalfWidthScalar::ZERO);
+
+        // A value below 2^128 lands entirely in the low half.
+        let (lo, hi) = Scalar::from(u128::MAX).split_at_128();
+        assert_eq!(lo, HalfWidthScalar::from(u128::MAX));
+        assert_eq!(hi, HalfWidthScalar::ZERO);
+
+        // 2^128 lands entirely in the high half, as a one.
+        let (lo, hi) = two_pow_128().split_at_128();
+        assert_eq!(lo, HalfWidthScalar::ZERO);
+        assert_eq!(hi, HalfWidthScalar::ONE);
+    }
+
+    #[test]
+    fn scalar_split_at_128_recombines() {
+        let mut rng = UnwrapErr(SysRng);
+        let two_128 = two_pow_128();
+
+        for _ in 0..32 {
+            let mut wide = [0u8; 64];
+            rng.fill_bytes(&mut wide);
+            let s = Scalar::from_bytes_mod_order_wide(&wide);
+
+            let (lo, hi) = s.split_at_128();
+
+            // Both halves must satisfy the `HalfWidthScalar` bound by construction, so feeding
+            // them back through the checked constructor must succeed.
+            assert_eq!(HalfWidthScalar::try_from(*lo.as_scalar()), Ok(lo));
+            assert_eq!(HalfWidthScalar::try_from(*hi.as_scalar()), Ok(hi));
+
+            // s == lo + hi * 2^128
+            assert_eq!(*lo.as_scalar() + *hi.as_scalar() * two_128, s);
+        }
+    }
+
+    #[cfg(feature = "zeroize")]
+    #[test]
+    fn half_width_scalar_zeroize() {
+        let mut x = HalfWidthScalar::from(u128::MAX);
+        x.zeroize();
+        assert_eq!(x, HalfWidthScalar::ZERO);
+    }
+
+    proptest::proptest! {
+        /// `from_bytes` and `to_bytes` are inverse for every 16-byte string, and the result always
+        /// satisfies the half-width bound.
+        #[test]
+        fn proptest_half_width_scalar_byte_round_trip(
+            bytes in proptest::array::uniform16(proptest::num::u8::ANY),
+        ) {
+            let x = HalfWidthScalar::from_bytes(bytes);
+
+            proptest::prop_assert_eq!(x.to_bytes(), bytes);
+            proptest::prop_assert_eq!(x.as_scalar(), &Scalar::from(u128::from_le_bytes(bytes)));
+            proptest::prop_assert_eq!(HalfWidthScalar::try_from(*x.as_scalar()), Ok(x));
+        }
+
+        /// `split_at_128` reconstructs any scalar, and never produces an out-of-range half.
+        #[test]
+        fn proptest_scalar_split_at_128(
+            bytes in proptest::array::uniform32(proptest::num::u8::ANY),
+        ) {
+            let s = Scalar::from_bytes_mod_order(bytes);
+            let (lo, hi) = s.split_at_128();
+
+            proptest::prop_assert_eq!(HalfWidthScalar::try_from(*lo.as_scalar()), Ok(lo));
+            proptest::prop_assert_eq!(HalfWidthScalar::try_from(*hi.as_scalar()), Ok(hi));
+            proptest::prop_assert_eq!(
+                *lo.as_scalar() + *hi.as_scalar() * two_pow_128(),
+                s
+            );
         }
     }
 }

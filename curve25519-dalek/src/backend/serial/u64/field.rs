@@ -24,6 +24,15 @@ use subtle::ConditionallySelectable;
 #[cfg(feature = "zeroize")]
 use zeroize::Zeroize;
 
+/// Limbs representing the integer 16p, where p is 2^255 - 19. Used in subtraction routines.
+const SIXTEEN_P: [u64; 5] = [
+    36028797018963664u64,
+    36028797018963952u64,
+    36028797018963952u64,
+    36028797018963952u64,
+    36028797018963952u64,
+];
+
 /// A `FieldElement51` represents an element of the field
 /// \\( \mathbb Z / (2\^{255} - 19)\\).
 ///
@@ -56,17 +65,27 @@ impl Zeroize for FieldElement51 {
 }
 
 impl<'a> AddAssign<&'a FieldElement51> for FieldElement51 {
+    /// Given `self` and `_rhs`, set `self` to `self + _rhs`
+    ///
+    /// # Requires
+    /// `self.0[i] + _rhs.0[i]` MUST be < 2^64 for all `i`
+    ///
+    /// # Postcondition
+    /// `out.0[i] == self.0 + _rhs.0[i]` for all `i`
     fn add_assign(&mut self, _rhs: &'a FieldElement51) {
-        let mut i = 0;
-        while i < 5 {
+        for i in 0..5 {
             self.0[i] += _rhs.0[i];
-            i += 1;
         }
     }
 }
 
 impl<'a> Add<&'a FieldElement51> for &FieldElement51 {
     type Output = FieldElement51;
+
+    /// Given `self` and `_rhs`, return `self + _rhs`
+    ///
+    /// # Requires
+    /// `self.0[i] + _rhs.[i]` MUST be < 2^64 for all `i`
     fn add(self, _rhs: &'a FieldElement51) -> FieldElement51 {
         let mut output = *self;
         output += _rhs;
@@ -75,6 +94,14 @@ impl<'a> Add<&'a FieldElement51> for &FieldElement51 {
 }
 
 impl<'a> SubAssign<&'a FieldElement51> for FieldElement51 {
+    /// Given \\(x,y\\), return \\(x - y\\).
+    ///
+    /// # Requires
+    /// Each limb of `self` must be < 2^64 - 2^55. And each limb of `rhs`
+    /// MUST be ≤ 2^55 - 304.
+    ///
+    /// # Postcondition
+    /// Each limb of the output is < 2^(51 + epsilon) where epsilon = 1e-10
     fn sub_assign(&mut self, _rhs: &'a FieldElement51) {
         let result = (self as &FieldElement51) - _rhs;
         self.0 = result.0;
@@ -83,6 +110,15 @@ impl<'a> SubAssign<&'a FieldElement51> for FieldElement51 {
 
 impl<'a> Sub<&'a FieldElement51> for &FieldElement51 {
     type Output = FieldElement51;
+
+    /// Given \\(x,y\\), return \\(x - y\\).
+    ///
+    /// # Requires
+    /// Each limb of `self` must be < 2^64 - 2^55. And each limb of `rhs`
+    /// MUST be ≤ 2^55 - 304.
+    ///
+    /// # Postcondition
+    /// Each limb of the output is < 2^(51 + epsilon) where epsilon = 1e-10
     fn sub(self, _rhs: &'a FieldElement51) -> FieldElement51 {
         // To avoid underflow, first add a multiple of p.
         // Choose 16*p = p << 4 to be larger than 54-bit _rhs.
@@ -93,17 +129,23 @@ impl<'a> Sub<&'a FieldElement51> for &FieldElement51 {
         //
         // Since we don't yet have type-level integers to do this, we
         // have to add an explicit reduction call here.
-        FieldElement51::reduce([
-            (self.0[0] + 36028797018963664u64) - _rhs.0[0],
-            (self.0[1] + 36028797018963952u64) - _rhs.0[1],
-            (self.0[2] + 36028797018963952u64) - _rhs.0[2],
-            (self.0[3] + 36028797018963952u64) - _rhs.0[3],
-            (self.0[4] + 36028797018963952u64) - _rhs.0[4],
-        ])
+        //
+        // Note the constant added in limb 0 is 2^55 - 304, hence our
+        // precondition
+        FieldElement51::reduce(core::array::from_fn(|i| {
+            self.0[i] + SIXTEEN_P[i] - _rhs.0[i]
+        }))
     }
 }
 
 impl<'a> MulAssign<&'a FieldElement51> for FieldElement51 {
+    /// Given `self` and `_rhs`, set `self` to `self * _rhs`
+    ///
+    /// # Requires
+    /// Each limb in `self` and `_rhs` MUST be < 2^54
+    ///
+    /// # Postcondition
+    /// The limbs of the output are all < 2^(51 + epsilon) where epsilon is 1e-11
     fn mul_assign(&mut self, _rhs: &'a FieldElement51) {
         let result = (self as &FieldElement51) * _rhs;
         self.0 = result.0;
@@ -113,6 +155,13 @@ impl<'a> MulAssign<&'a FieldElement51> for FieldElement51 {
 impl<'a> Mul<&'a FieldElement51> for &FieldElement51 {
     type Output = FieldElement51;
 
+    /// Given `self` and `_rhs`, return `self * _rhs`
+    ///
+    /// # Requires
+    /// Each limb in `self` and `_rhs` MUST be < 2^54
+    ///
+    /// # Postcondition
+    /// The limbs of the output are all < 2^(51 + epsilon) where epsilon is 1e-11
     #[rustfmt::skip] // keep alignment of c* calculations
     fn mul(self, _rhs: &'a FieldElement51) -> FieldElement51 {
         /// Helper function to multiply two 64-bit integers with 128
@@ -217,6 +266,14 @@ impl<'a> Mul<&'a FieldElement51> for &FieldElement51 {
 
 impl Neg for &FieldElement51 {
     type Output = FieldElement51;
+
+    /// Given \\(x\\), return \\(-x\\).
+    ///
+    /// # Requires
+    /// Each limb of `self` MUST be ≤ 2^55 - 304
+    ///
+    /// # Postcondition
+    /// Each limb of the output is < 2^(51 + epsilon) where epsilon = 1e-10
     fn neg(self) -> FieldElement51 {
         let mut output = *self;
         output.negate();
@@ -275,19 +332,20 @@ impl FieldElement51 {
     ]);
 
     /// Invert the sign of this field element
+    ///
+    /// # Requires
+    /// Each limb of `self` MUST be ≤ 2^55 - 304
+    ///
+    /// # Postcondition
+    /// Each limb of the output is < 2^(51 + epsilon) where epsilon = 1e-10
     pub fn negate(&mut self) {
         // See commentary in the Sub impl
-        let neg = FieldElement51::reduce([
-            36028797018963664u64 - self.0[0],
-            36028797018963952u64 - self.0[1],
-            36028797018963952u64 - self.0[2],
-            36028797018963952u64 - self.0[3],
-            36028797018963952u64 - self.0[4],
-        ]);
+        let neg = FieldElement51::reduce(core::array::from_fn(|i| SIXTEEN_P[i] - self.0[i]));
         self.0 = neg.0;
     }
 
-    /// Given 64-bit input limbs, reduce to enforce the bound 2^(51 + epsilon).
+    /// Given 64-bit input limbs, reduce to enforce the bound 2^(51 + epsilon) for all
+    /// limbs, where epsilon = 1e-10.
     #[inline(always)]
     fn reduce(mut limbs: [u64; 5]) -> FieldElement51 {
         const LOW_51_BIT_MASK: u64 = (1u64 << 51) - 1;
@@ -336,6 +394,8 @@ impl FieldElement51 {
     /// the canonical encoding, and check that the input was
     /// canonical.
     ///
+    /// # Postcondition
+    /// The limbs of the output are all < 2^51
     #[rustfmt::skip] // keep alignment of bit shifts
     pub const fn from_bytes(bytes: &[u8; 32]) -> FieldElement51 {
         const fn load8_at(input: &[u8], i: usize) -> u64 {
@@ -362,12 +422,6 @@ impl FieldElement51 {
         // load bits [192,256), shift to [204,112)
         , (load8_at(bytes, 24) >> 12) & low_51_bit_mask
         ])
-    }
-
-    /// Renamed to `to_bytes`.
-    #[deprecated(since = "4.1.4", note = "use `to_bytes` instead")]
-    pub fn as_bytes(&self) -> [u8; 32] {
-        self.to_bytes()
     }
 
     /// Serialize this `FieldElement51` to a 32-byte array.  The
@@ -458,125 +512,197 @@ impl FieldElement51 {
     }
 
     /// Given `k > 0`, return `self^(2^k)`.
-    #[rustfmt::skip] // keep alignment of c* calculations
+    ///
+    /// # Requires
+    /// Each limb in `self` MUST be < 2^54
+    ///
+    /// # Postcondition
+    /// The entries of the output are all < 2^(51 + epsilon), where epsilon = 1e-9
     pub fn pow2k(&self, mut k: u32) -> FieldElement51 {
-
-        debug_assert!( k > 0 );
-
-        /// Multiply two 64-bit integers with 128 bits of output.
-        #[inline(always)]
-        fn m(x: u64, y: u64) -> u128 {
-            (x as u128) * (y as u128)
-        }
+        debug_assert!(k > 0);
 
         let mut a: [u64; 5] = self.0;
 
-        while k > 0 {
-            // Precondition: assume input limbs a[i] are bounded as
-            //
-            // a[i] < 2^(51 + b)
-            //
-            // where b is a real parameter measuring the "bit excess" of the limbs.
-
-            // Precomputation: 64-bit multiply by 19.
-            //
-            // This fits into a u64 whenever 51 + b + lg(19) < 64.
-            //
-            // Since 51 + b + lg(19) < 51 + 4.25 + b
-            //                       = 55.25 + b,
-            // this fits if b < 8.75.
-            let a3_19 = 19 * a[3];
-            let a4_19 = 19 * a[4];
-
-            // Multiply to get 128-bit coefficients of output.
-            //
-            // The 128-bit multiplications by 2 turn into 1 slr + 1 slrd each,
-            // which doesn't seem any better or worse than doing them as precomputations
-            // on the 64-bit inputs.
-            let     c0: u128 = m(a[0],  a[0]) + 2*( m(a[1], a4_19) + m(a[2], a3_19) );
-            let mut c1: u128 = m(a[3], a3_19) + 2*( m(a[0],  a[1]) + m(a[2], a4_19) );
-            let mut c2: u128 = m(a[1],  a[1]) + 2*( m(a[0],  a[2]) + m(a[4], a3_19) );
-            let mut c3: u128 = m(a[4], a4_19) + 2*( m(a[0],  a[3]) + m(a[1],  a[2]) );
-            let mut c4: u128 = m(a[2],  a[2]) + 2*( m(a[0],  a[4]) + m(a[1],  a[3]) );
-
-            // Same bound as in multiply:
-            //    c[i] < 2^(102 + 2*b) * (1+i + (4-i)*19)
-            //         < 2^(102 + lg(1 + 4*19) + 2*b)
-            //         < 2^(108.27 + 2*b)
-            //
-            // The carry (c[i] >> 51) fits into a u64 when
-            //    108.27 + 2*b - 51 < 64
-            //    2*b < 6.73
-            //    b < 3.365.
-            //
-            // So we require b < 3 to ensure this fits.
-            // debug_assert!(a[0] < (1 << 54));
-            // debug_assert!(a[1] < (1 << 54));
-            // debug_assert!(a[2] < (1 << 54));
-            // debug_assert!(a[3] < (1 << 54));
-            // debug_assert!(a[4] < (1 << 54));
-
-            const LOW_51_BIT_MASK: u64 = (1u64 << 51) - 1;
-
-            // Casting to u64 and back tells the compiler that the carry is bounded by 2^64, so
-            // that the addition is a u128 + u64 rather than u128 + u128.
-            c1 += ((c0 >> 51) as u64) as u128;
-            a[0] = (c0 as u64) & LOW_51_BIT_MASK;
-
-            c2 += ((c1 >> 51) as u64) as u128;
-            a[1] = (c1 as u64) & LOW_51_BIT_MASK;
-
-            c3 += ((c2 >> 51) as u64) as u128;
-            a[2] = (c2 as u64) & LOW_51_BIT_MASK;
-
-            c4 += ((c3 >> 51) as u64) as u128;
-            a[3] = (c3 as u64) & LOW_51_BIT_MASK;
-
-            let carry: u64 = (c4 >> 51) as u64;
-            a[4] = (c4 as u64) & LOW_51_BIT_MASK;
-
-            // To see that this does not overflow, we need a[0] + carry * 19 < 2^64.
-            //
-            // c4 < a2^2 + 2*a0*a4 + 2*a1*a3 + (carry from c3)
-            //    < 2^(102 + 2*b + lg(5)) + 2^64.
-            //
-            // When b < 3 we get
-            //
-            // c4 < 2^110.33  so that carry < 2^59.33
-            //
-            // so that
-            //
-            // a[0] + carry * 19 < 2^51 + 19 * 2^59.33 < 2^63.58
-            //
-            // and there is no overflow.
-            a[0] += carry * 19;
-
-            // Now a[1] < 2^51 + 2^(64 -51) = 2^51 + 2^13 < 2^(51 + epsilon).
-            a[1] += a[0] >> 51;
-            a[0] &= LOW_51_BIT_MASK;
-
-            // Now all a[i] < 2^(51 + epsilon) and a = self^(2^k).
+        loop {
+            // square_limbs has the same precondition and postcondition as this function.
+            // Also its precondition is satisfied by its postcondition, so we can feed the
+            // output into itself.
+            a = square_limbs(a);
 
             k -= 1;
+            if k == 0 {
+                break;
+            }
         }
 
         FieldElement51(a)
     }
 
     /// Returns the square of this field element.
+    ///
+    /// # Requires
+    /// Each limb in `self` MUST be < 2^54
+    ///
+    /// # Postcondition
+    /// Each limb of the output is < 2^(51 + epsilon) where epsilon = 1e-11
     pub fn square(&self) -> FieldElement51 {
-        self.pow2k(1)
+        FieldElement51(square_limbs(self.0))
     }
 
     /// Returns 2 times the square of this field element.
+    ///
+    /// # Requires
+    /// Each limb in `self` MUST be < 2^54
+    ///
+    /// # Postcondition
+    /// Each limb of the output is < 2^(51 + epsilon) where epsilon = 1e-11
     pub fn square2(&self) -> FieldElement51 {
-        let mut square = self.pow2k(1);
-        let mut i = 0;
-        while i < 5 {
-            square.0[i] *= 2;
-            i += 1;
+        let mut square = square_limbs(self.0);
+        for limb in &mut square {
+            *limb *= 2;
         }
 
-        square
+        // square_limbs returns limbs less than 2^(51 + epsilon). Multiplying by 2 gives
+        // us our postcondition
+        FieldElement51(square)
+    }
+}
+
+/// Given the limbs of \\(x\\), return the limbs of \\(x^2\\).
+///
+/// # Requires
+/// Each entry in `a` MUST be < 2^54
+///
+/// # Postcondition
+/// Each entry of the output is < 2^(51 + epsilon) where epsilon = 1e-11
+#[rustfmt::skip] // keep alignment of c* calculations
+#[inline(always)]
+fn square_limbs(mut a: [u64; 5]) -> [u64; 5] {
+    /// Multiply two 64-bit integers with 128 bits of output.
+    #[inline(always)]
+    fn m(x: u64, y: u64) -> u128 {
+        (x as u128) * (y as u128)
+    }
+
+    // Precondition: assume input limbs a[i] are bounded as
+    //
+    // a[i] < 2^(51 + b)
+    //
+    // where b is a real parameter measuring the "bit excess" of the limbs.
+
+    // Precomputation: 64-bit multiply by 19.
+    //
+    // This fits into a u64 whenever 51 + b + lg(19) < 64.
+    //
+    // Since 51 + b + lg(19) < 51 + 4.25 + b
+    //                       = 55.25 + b,
+    // this fits if b < 8.75.
+    let a3_19 = 19 * a[3];
+    let a4_19 = 19 * a[4];
+
+    // Multiply to get 128-bit coefficients of output.
+    //
+    // The 128-bit multiplications by 2 turn into 1 slr + 1 slrd each,
+    // which doesn't seem any better or worse than doing them as precomputations
+    // on the 64-bit inputs.
+    let     c0: u128 = m(a[0],  a[0]) + 2*( m(a[1], a4_19) + m(a[2], a3_19) );
+    let mut c1: u128 = m(a[3], a3_19) + 2*( m(a[0],  a[1]) + m(a[2], a4_19) );
+    let mut c2: u128 = m(a[1],  a[1]) + 2*( m(a[0],  a[2]) + m(a[4], a3_19) );
+    let mut c3: u128 = m(a[4], a4_19) + 2*( m(a[0],  a[3]) + m(a[1],  a[2]) );
+    let mut c4: u128 = m(a[2],  a[2]) + 2*( m(a[0],  a[4]) + m(a[1],  a[3]) );
+
+    // Same bound as in multiply:
+    //    c[i] < 2^(102 + 2*b) * (1+i + (4-i)*19)
+    //         < 2^(102 + lg(1 + 4*19) + 2*b)
+    //         < 2^(108.27 + 2*b)
+    //
+    // The carry (c[i] >> 51) fits into a u64 when
+    //    108.27 + 2*b - 51 < 64
+    //    2*b < 6.73
+    //    b < 3.365.
+    //
+    // So we require b < 3 to ensure this fits.
+    debug_assert!(a[0] < (1 << 54));
+    debug_assert!(a[1] < (1 << 54));
+    debug_assert!(a[2] < (1 << 54));
+    debug_assert!(a[3] < (1 << 54));
+    debug_assert!(a[4] < (1 << 54));
+
+    const LOW_51_BIT_MASK: u64 = (1u64 << 51) - 1;
+
+    // Casting to u64 and back tells the compiler that the carry is bounded by 2^64, so
+    // that the addition is a u128 + u64 rather than u128 + u128.
+    c1 += ((c0 >> 51) as u64) as u128;
+    a[0] = (c0 as u64) & LOW_51_BIT_MASK;
+
+    c2 += ((c1 >> 51) as u64) as u128;
+    a[1] = (c1 as u64) & LOW_51_BIT_MASK;
+
+    c3 += ((c2 >> 51) as u64) as u128;
+    a[2] = (c2 as u64) & LOW_51_BIT_MASK;
+
+    c4 += ((c3 >> 51) as u64) as u128;
+    a[3] = (c3 as u64) & LOW_51_BIT_MASK;
+
+    let carry: u64 = (c4 >> 51) as u64;
+    a[4] = (c4 as u64) & LOW_51_BIT_MASK;
+
+    // To see that this does not overflow, we need a[0] + carry * 19 < 2^64.
+    //
+    // c4 < a2^2 + 2*a0*a4 + 2*a1*a3 + (carry from c3)
+    //    < 2^(102 + 2*b + lg(5)) + 2^64.
+    //
+    // When b < 3 we get
+    //
+    // c4 < 2^110.33  so that carry < 2^59.33
+    //
+    // so that
+    //
+    // a[0] + carry * 19 < 2^51 + 19 * 2^59.33 < 2^63.58
+    //
+    // and there is no overflow.
+    a[0] += carry * 19;
+
+    // Now a[1] < 2^51 + 2^(64 -51) = 2^51 + 2^13 < 2^(51 + epsilon).
+    a[1] += a[0] >> 51;
+    a[0] &= LOW_51_BIT_MASK;
+
+    // Now all a[i] < 2^(51 + epsilon) and a = (input)^2.
+
+    a
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+
+    proptest::proptest! {
+        /// `square` and `square2` must agree with `mul` on all valid inputs.
+        #[test]
+        fn proptest_square_agrees_with_mul(
+            bits in 50u32..=54, // Go up to the max allowable input to square* functions, 2^54-1
+            limbs in proptest::array::uniform5(proptest::num::u64::ANY),
+        ) {
+            // Sample uniform limbs and then mask to `bits`, so that we explore various bitlengths
+            let mask = (1u64 << bits) - 1;
+            let x = FieldElement51(limbs.map(|limb| limb & mask));
+            let sq = x.square();
+
+            proptest::prop_assert_eq!(sq.to_bytes(), (&x * &x).to_bytes());
+            proptest::prop_assert_eq!(x.square2().to_bytes(), (&sq + &sq).to_bytes());
+        }
+    }
+
+    /// `square` and `square2` must agree with `mul` at the edges of the valid input range:
+    /// zero, one, and the largest limbs `square` accepts
+    #[test]
+    fn square_agrees_with_mul_at_bounds() {
+        for limbs in [[0; 5], [1, 0, 0, 0, 0], [(1 << 54) - 1; 5]] {
+            let x = FieldElement51(limbs);
+            let sq = x.square();
+
+            assert_eq!(sq.to_bytes(), (&x * &x).to_bytes());
+            assert_eq!(x.square2().to_bytes(), (&sq + &sq).to_bytes());
+        }
     }
 }

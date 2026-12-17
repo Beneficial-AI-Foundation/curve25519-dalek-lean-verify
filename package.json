@@ -4,14 +4,10 @@
   "description": "A project to formally verify curve25519-dalek",
   "type": "module",
   "scripts": {
-    "aeneas-install": "tsx scripts/aeneas-install.ts",
-    "aeneas-extract": "tsx scripts/aeneas-extract.ts",
     "docs:dev": "vitepress dev site",
     "docs:build": "vitepress build site",
     "docs:preview": "vitepress preview site",
-    "docs:rust": "bash scripts/build-rust-docs.sh",
-    "src-diff": "node scripts/src-diff.js",
-    "warning-diff": "node scripts/warning-diff.js"
+    "docs:rust": "bash scripts/build-rust-docs.sh"
   },
   "dependencies": {
     "@vueuse/core": "^14.1.0",

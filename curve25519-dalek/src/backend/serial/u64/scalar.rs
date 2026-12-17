@@ -65,18 +65,10 @@ impl Scalar52 {
     #[rustfmt::skip] // keep alignment of s[*] calculations
     pub fn from_bytes(bytes: &[u8; 32]) -> Scalar52 {
         let mut words = [0u64; 4];
-        let mut i = 0;
-        while i < 4 {
-            let base = i * 8;
-            words[i] = (bytes[base] as u64)
-                | ((bytes[base + 1] as u64) << 8)
-                | ((bytes[base + 2] as u64) << 16)
-                | ((bytes[base + 3] as u64) << 24)
-                | ((bytes[base + 4] as u64) << 32)
-                | ((bytes[base + 5] as u64) << 40)
-                | ((bytes[base + 6] as u64) << 48)
-                | ((bytes[base + 7] as u64) << 56);
-            i += 1;
+        for i in 0..4 {
+            for j in 0..8 {
+                words[i] |= (bytes[(i * 8) + j] as u64) << (j * 8);
+            }
         }
 
         let mask = (1u64 << 52) - 1;
@@ -96,18 +88,10 @@ impl Scalar52 {
     #[rustfmt::skip] // keep alignment of lo[*] and hi[*] calculations
     pub fn from_bytes_wide(bytes: &[u8; 64]) -> Scalar52 {
         let mut words = [0u64; 8];
-        let mut i = 0;
-        while i < 8 {
-            // Explicitly unrolled inner loop - 8 steps
-            words[i] |= (bytes[i * 8] as u64) << (0);
-            words[i] |= (bytes[(i * 8) + 1] as u64) << (8);
-            words[i] |= (bytes[(i * 8) + 2] as u64) << (2 * 8);
-            words[i] |= (bytes[(i * 8) + 3] as u64) << (3 * 8);
-            words[i] |= (bytes[(i * 8) + 4] as u64) << (4 * 8);
-            words[i] |= (bytes[(i * 8) + 5] as u64) << (5 * 8);
-            words[i] |= (bytes[(i * 8) + 6] as u64) << (6 * 8);
-            words[i] |= (bytes[(i * 8) + 7] as u64) << (7 * 8);
-            i += 1;
+        for i in 0..8 {
+            for j in 0..8 {
+                words[i] |= (bytes[(i * 8) + j] as u64) << (j * 8);
+            }
         }
 
         let mask = (1u64 << 52) - 1;
@@ -196,11 +180,9 @@ impl Scalar52 {
 
         // a - b
         let mut borrow: u64 = 0;
-        let mut i = 0;
-        while i < 5 {
+        for i in 0..5 {
             borrow = a[i].wrapping_sub(b[i] + (borrow >> 63));
             difference[i] = borrow & mask;
-            i += 1;
         }
 
         // conditionally add l if the difference is negative
@@ -212,14 +194,25 @@ impl Scalar52 {
         let mut carry: u64 = 0;
         let mask = (1u64 << 52) - 1;
 
-        let mut i = 0;
-        while i < 5 {
+        for i in 0..5 {
             let addend = u64::conditional_select(&0, &constants::L[i], condition);
             carry = (carry >> 52) + self[i] + addend;
             self[i] = carry & mask;
-            i += 1;
         }
 
+        carry
+    }
+
+    /// Compute a raw in-place carrying right shift over the limbs.
+    #[inline(always)]
+    pub(crate) fn shr1_assign(&mut self) -> u64 {
+        let mut carry: u64 = 0;
+        for i in (0..5).rev() {
+            let limb = self[i];
+            let next_carry = limb & 1;
+            self[i] = (limb >> 1) | (carry << 51);
+            carry = next_carry;
+        }
         carry
     }
 
@@ -342,10 +335,8 @@ impl Scalar52 {
     #[inline(never)]
     pub fn from_montgomery(&self) -> Scalar52 {
         let mut limbs = [0u128; 9];
-        let mut i = 0;
-        while i < 5 {
+        for i in 0..5 {
             limbs[i] = self[i] as u128;
-            i += 1;
         }
         Scalar52::montgomery_reduce(&limbs)
     }
