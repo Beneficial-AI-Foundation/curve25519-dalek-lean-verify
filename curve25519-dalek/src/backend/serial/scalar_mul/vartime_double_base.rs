@@ -10,9 +10,8 @@
 // - Henry de Valence <hdevalence@hdevalence.ca>
 #![allow(non_snake_case)]
 
-use core::cmp::Ordering;
-
 use crate::backend::serial::curve_models::{ProjectiveNielsPoint, ProjectivePoint};
+use crate::backend::util::add_naf_digit;
 use crate::constants;
 use crate::edwards::EdwardsPoint;
 use crate::scalar::Scalar;
@@ -20,7 +19,6 @@ use crate::traits::Identity;
 use crate::window::NafLookupTable5;
 
 /// Compute \\(aA + bB\\) in variable time, where \\(B\\) is the Ed25519 basepoint.
-#[allow(dead_code)]
 pub fn mul(a: &Scalar, A: &EdwardsPoint, b: &Scalar) -> EdwardsPoint {
     let a_naf = a.non_adjacent_form(5);
 
@@ -31,9 +29,7 @@ pub fn mul(a: &Scalar, A: &EdwardsPoint, b: &Scalar) -> EdwardsPoint {
 
     // Find starting index
     let mut i: usize = 255;
-    let mut j: usize = 256;
-    while j > 0 {
-        j -= 1;
+    for j in (0..256).rev() {
         i = j;
         if a_naf[i] != 0 || b_naf[i] != 0 {
             break;
@@ -51,17 +47,8 @@ pub fn mul(a: &Scalar, A: &EdwardsPoint, b: &Scalar) -> EdwardsPoint {
     loop {
         let mut t = r.double();
 
-        match a_naf[i].cmp(&0) {
-            Ordering::Greater => t = &t.as_extended() + &table_A.select(a_naf[i] as usize),
-            Ordering::Less => t = &t.as_extended() - &table_A.select(-a_naf[i] as usize),
-            Ordering::Equal => {}
-        }
-
-        match b_naf[i].cmp(&0) {
-            Ordering::Greater => t = &t.as_extended() + &table_B.select(b_naf[i] as usize),
-            Ordering::Less => t = &t.as_extended() - &table_B.select(-b_naf[i] as usize),
-            Ordering::Equal => {}
-        }
+        add_naf_digit!(t.as_extended(), a_naf[i], table_A);
+        add_naf_digit!(t.as_extended(), b_naf[i], table_B);
 
         r = t.as_projective();
 

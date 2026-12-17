@@ -10,10 +10,8 @@
 // - Henry de Valence <hdevalence@hdevalence.ca>
 
 #![no_std]
-#![cfg_attr(verify, feature(register_tool))]
-#![cfg_attr(verify, register_tool(aeneas))]
-#![cfg_attr(docsrs, feature(doc_auto_cfg, doc_cfg, doc_cfg_hide))]
-#![cfg_attr(docsrs, doc(cfg_hide(docsrs)))]
+#![cfg_attr(docsrs, feature(doc_cfg))]
+#![cfg_attr(docsrs, doc(auto_cfg(hide(docsrs))))]
 //------------------------------------------------------------------------
 // Documentation:
 //------------------------------------------------------------------------
@@ -26,6 +24,7 @@
 //------------------------------------------------------------------------
 #![cfg_attr(allow_unused_unsafe, allow(unused_unsafe))]
 #![warn(
+    clippy::mod_module_files,
     clippy::unwrap_used,
     missing_docs,
     rust_2018_idioms,
@@ -46,6 +45,9 @@ extern crate alloc;
 #[cfg(test)]
 #[macro_use]
 extern crate std;
+
+#[cfg(feature = "rand_core")]
+pub use rand_core;
 
 #[cfg(feature = "digest")]
 pub use digest;
@@ -92,8 +94,14 @@ pub(crate) mod backend;
 // Generic code for window lookups
 pub(crate) mod window;
 
+#[cfg(feature = "lizard")]
+mod lizard;
+
 pub use crate::{
-    edwards::EdwardsPoint, montgomery::MontgomeryPoint, ristretto::RistrettoPoint, scalar::Scalar,
+    edwards::EdwardsPoint,
+    montgomery::MontgomeryPoint,
+    ristretto::RistrettoPoint,
+    scalar::{HalfWidthScalar, Scalar},
 };
 
 // Build time diagnostics for validation
